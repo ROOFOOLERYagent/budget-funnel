@@ -23,6 +23,20 @@ DateTime? _parseDate(Object? v) => v == null ? null : DateTime.parse(v as String
 DateTime weekStartOf(DateTime d) =>
     DateTime(d.year, d.month, d.day - (d.weekday % 7));
 
+/// Days in one bill-split period (7 x the "every N weeks" setting).
+int get periodDays => 7 * store.periodWeeks;
+
+/// First day (a Sunday) of the N-week period that contains [d].
+DateTime periodStartOf(DateTime d) {
+  final n = store.periodWeeks;
+  final ws = weekStartOf(d);
+  if (n <= 1) return ws;
+  final a = store.periodAnchor;
+  final weeks = daysBetween(a, ws) ~/ 7;
+  final idx = (weeks / n).floor();
+  return DateTime(a.year, a.month, a.day + idx * n * 7);
+}
+
 /// Whole days between two dates (safe across daylight saving changes).
 int daysBetween(DateTime a, DateTime b) =>
     DateTime.utc(b.year, b.month, b.day)
@@ -181,6 +195,16 @@ class PhoneStorage {
 }
 
 class Store extends ChangeNotifier {
+  int periodWeeks = 1; // bill split: figure out bills every N weeks
+  DateTime periodAnchor = DateTime(2020, 1, 5); // a Sunday that periods count from
+  String get periodUnit => periodWeeks == 1 ? 'wk' : '$periodWeeks-wk period';
+
+  void setPeriodWeeks(int n) {
+    periodWeeks = n;
+    periodAnchor = weekStartOf(now); // the new period starts this week
+    notifyListeners();
+  }
+
   bool ready = false;
   bool sleek = true; // look & feel: sleek (dark) or simple (original)
   FunnelMode mode = FunnelMode.direct;
@@ -189,7 +213,7 @@ class Store extends ChangeNotifier {
   final List<Txn> txns = [];
   final Set<String> paid = {};
 
-  // ---------- saving to the phone / browser ----------
+  // ---------- saving to the phone ----------
   final PhoneStorage _storage = PhoneStorage();
 
   Map<String, dynamic> toJson() => {
@@ -198,6 +222,8 @@ class Store extends ChangeNotifier {
         'ready': ready,
         'sleek': sleek,
         'mode': mode.name,
+        'periodWeeks': periodWeeks,
+        'periodAnchor': periodAnchor.toIso8601String(),
         'stages': [
           for (final st in stages)
             {
@@ -250,6 +276,8 @@ class Store extends ChangeNotifier {
         ..clear()
         ..addAll(newPaid);
       sleek = (j['sleek'] as bool?) ?? true;
+      periodWeeks = (j['periodWeeks'] as int?) ?? 1;
+      periodAnchor = _parseDate(j['periodAnchor']) ?? DateTime(2020, 1, 5);
       mode = FunnelMode.values.byName((j['mode'] as String?) ?? 'direct');
       ready = (j['ready'] as bool?) ?? false;
     } catch (_) {
@@ -267,6 +295,7 @@ class Store extends ChangeNotifier {
   @override
   void notifyListeners() {
     if (!_applying) {
+      // Remember how things looked before this change so it can be undone.
       final cur = _snap();
       if (_lastSnap.isNotEmpty && cur != _lastSnap) {
         _undo.add(_lastSnap);
@@ -331,6 +360,8 @@ class Store extends ChangeNotifier {
     mode = FunnelMode.values.byName((j['mode'] as String?) ?? 'direct');
     ready = (j['ready'] as bool?) ?? false;
     overrideDate = _parseDate(j['override']);
+    periodWeeks = (j['periodWeeks'] as int?) ?? 1;
+    periodAnchor = _parseDate(j['periodAnchor']) ?? DateTime(2020, 1, 5);
   }
 
   DateTime get now => overrideDate ?? DateTime.now();
@@ -378,6 +409,7 @@ class Store extends ChangeNotifier {
       it.repeats = false;
       it.saved = 0;
       it.savedForDue = null;
+      // If dueDate was in a future month, pull it back to this paid month so it doesn't stay active.
       if (it.dueDate != null &&
           (it.dueDate!.year * 12 + it.dueDate!.month) > (y * 12 + m)) {
         it.dueDate = DateTime(y, m, it.dueDate!.day);
@@ -388,6 +420,7 @@ class Store extends ChangeNotifier {
       it.created = today;
       it.saved = nextSaved;
       it.savedForDue = cleanNext;
+      // Make sure the newly chosen due month isn't pre-marked paid.
       paid.remove(_pk(it, cleanNext.year, cleanNext.month));
     }
     notifyListeners();
@@ -421,11 +454,11 @@ class Store extends ChangeNotifier {
     notifyListeners();
   }
 
-  DateTime get weekStartNow => weekStartOf(now);
+  DateTime get weekStartNow => periodStartOf(now);
 
   DateTime get weekEndNow {
     final s = weekStartNow;
-    return DateTime(s.year, s.month, s.day + 6);
+    return DateTime(s.year, s.month, s.day + periodDays - 1);
   }
 
   /// Next due date for a bill (an unpaid overdue one this month counts).
@@ -487,9 +520,10 @@ class Store extends ChangeNotifier {
     var start = prev ?? it.created;
     if (start.isBefore(it.created)) start = it.created;
 
-    final startWeek = weekStartOf(start);
-    final dueWeek = weekStartOf(due);
-    final fullWeeks = (daysBetween(startWeek, dueWeek) ~/ 7).clamp(0, 52);
+    final startWeek = periodStartOf(start);
+    final dueWeek = periodStartOf(due);
+    // Number of full Sun-Sat weeks from startWeek up to the Saturday before dueWeek.
+    final fullWeeks = (daysBetween(startWeek, dueWeek) ~/ periodDays).clamp(0, 52);
     final totalWeeks = fullWeeks < 1 ? 1 : fullWeeks;
     final saved = savedFor(it, currentDay);
     final need = fullAmt - saved > 0 ? fullAmt - saved : 0.0;
@@ -507,6 +541,7 @@ class Store extends ChangeNotifier {
         due, startWeek, dueWeek, fullAmt, totalWeeks, slice, overdue, isP);
   }
 
+  /// Target amount that should be accumulated in [it] by the end of [weekStart].
   double _targetByWeek(
       Item it, DateTime weekStart, DateTime currentDay, double fullAmt,
       {required bool isCurrent}) {
@@ -525,11 +560,17 @@ class Store extends ChangeNotifier {
     if (weekStart.isBefore(cyc.startWeek)) {
       return sv.clamp(0.0, fullAmt).toDouble();
     }
-    final elapsedWeeks = (daysBetween(cyc.startWeek, weekStart) ~/ 7) + 1;
+    final elapsedWeeks = (daysBetween(cyc.startWeek, weekStart) ~/ periodDays) + 1;
     final clampedWeeks = elapsedWeeks.clamp(1, cyc.totalPeriods);
     return (sv + cyc.perPeriod * clampedWeeks).clamp(0.0, fullAmt).toDouble();
   }
 
+  /// Pours a single week's [weekIncome] and [weekItemSpent] / [weekFreeSpent]
+  /// down the funnel:
+  /// - Bills accumulate week-by-week across full weeks before due date and skip
+  ///   any bill that already has enough money for that week's target.
+  /// - Lower funnel parts (Part 2 %, fun money, etc.) keep their accumulated
+  ///   money across weeks instead of resetting to zero on Sunday.
   void _pourWeek({
     required Plan p,
     required DateTime currentDay,
@@ -571,7 +612,7 @@ class Store extends ChangeNotifier {
 
       for (final it in ordered) {
         final fullAmt = it.amount(inflow);
-        final existed = !weekStart.isBefore(weekStartOf(it.created));
+        final existed = !weekStart.isBefore(periodStartOf(it.created));
         final sv = savedFor(it, currentDay);
         final alreadyFunded = p.funded[it.id] ?? 0.0;
 
@@ -604,6 +645,9 @@ class Store extends ChangeNotifier {
               (netFull - alreadyFunded).clamp(0.0, double.infinity).toDouble();
         }
 
+        // Skip bills already filled for this week's target; for non-bill
+        // percent items, pour their share of this week's inflow on top of
+        // whatever money stayed from earlier weeks.
         final double f;
         if (isWeeklyBill(it)) {
           f = neededNow <= 0.005 || pool <= 0.0
@@ -662,12 +706,15 @@ class Store extends ChangeNotifier {
       p.stageFunded.add(0);
     }
 
+    // Seed any money already set aside ("saved") for bills so it counts toward
+    // the bill right away and isn't lost across week changes.
     for (var si = 0; si < stages.length; si++) {
       for (final it in stages[si].items) {
         final sv = savedFor(it, currentDay);
         if (sv > 0) {
           p.funded[it.id] = sv;
         }
+        // Fun money can start with a balance the person already had.
         if (it.kind == Kind.fun && it.saved > 0) {
           p.funded[it.id] = it.saved;
           p.target[it.id] = it.saved;
@@ -695,7 +742,7 @@ class Store extends ChangeNotifier {
         p: p,
         currentDay: currentDay,
         split: false,
-        weekStart: weekStartOf(currentDay),
+        weekStart: periodStartOf(currentDay),
         isCurrent: true,
         weekIncome: received,
         weekItemSpent: itemSpent,
@@ -705,14 +752,14 @@ class Store extends ChangeNotifier {
       return p;
     }
 
-    final currentWeek = weekStartOf(currentDay);
-    final weekEnd =
-        DateTime(currentWeek.year, currentWeek.month, currentWeek.day + 7);
+    final currentWeek = periodStartOf(currentDay);
+    final weekEnd = DateTime(
+        currentWeek.year, currentWeek.month, currentWeek.day + periodDays);
     final weeksMap = <DateTime, List<Txn>>{};
     for (final t in txns) {
       final d = _dateOnly(t.date);
       if (!d.isBefore(weekEnd)) continue;
-      weeksMap.putIfAbsent(weekStartOf(d), () => []).add(t);
+      weeksMap.putIfAbsent(periodStartOf(d), () => []).add(t);
     }
 
     var firstWeek = currentWeek;
@@ -721,14 +768,14 @@ class Store extends ChangeNotifier {
     }
     for (final st in stages) {
       for (final it in st.items) {
-        final cw = weekStartOf(it.created);
+        final cw = periodStartOf(it.created);
         if (cw.isBefore(firstWeek)) firstWeek = cw;
       }
     }
 
     for (var ws = firstWeek;
         !ws.isAfter(currentWeek);
-        ws = DateTime(ws.year, ws.month, ws.day + 7)) {
+        ws = DateTime(ws.year, ws.month, ws.day + periodDays)) {
       final wTxns = weeksMap[ws] ?? const <Txn>[];
       double wInc = 0;
       double wFreeSpent = 0;
@@ -755,16 +802,17 @@ class Store extends ChangeNotifier {
     }
 
     _applyDirect(p, weeksMap.values.expand((x) => x),
-        (t) => weekStartOf(_dateOnly(t.date)) == currentWeek);
+        (t) => periodStartOf(_dateOnly(t.date)) == currentWeek);
     return p;
   }
 
+  /// Money the person put straight into one spot (skips the funnel order).
   void _applyDirect(Plan p, Iterable<Txn> list, bool Function(Txn) counts) {
     for (final t in list) {
       if (!t.income || t.dest == null) continue;
       final it = t.dest == -1 ? null : findItem(t.dest!);
       if (it == null) {
-        p.free += t.amount;
+        p.free += t.amount; // free money (or the item no longer exists)
       } else {
         p.funded[it.id] = (p.funded[it.id] ?? 0) + t.amount;
         for (var i = 0; i < stages.length; i++) {
@@ -850,6 +898,11 @@ Widget statusPill(BuildContext context, String text, Color fg, Color bg,
   );
 }
 
+/// Progress bar:
+/// - Emerald/green: full & untouched (reaches target)
+/// - Amber/yellow: partially funded or partially spent down
+/// - Rose/red: overspent
+/// - Grey: empty
 Widget fundBar(BuildContext context, double current, double target,
     {bool spentSome = false, bool overspent = false}) {
   final dark = isDark(context);
@@ -913,6 +966,7 @@ Widget fundBar(BuildContext context, double current, double target,
   );
 }
 
+/// Big top card (sleek obsidian-teal glass card in sleek mode).
 Widget heroCard(BuildContext context, Widget child) {
   if (!store.sleek) {
     return Card(
@@ -968,6 +1022,7 @@ Widget heroCard(BuildContext context, Widget child) {
   );
 }
 
+/// The connector between funnel parts.
 Widget flowConnector(BuildContext context, String label) {
   final cs = Theme.of(context).colorScheme;
   if (!store.sleek) {
@@ -1036,6 +1091,7 @@ Widget flowConnector(BuildContext context, String label) {
   );
 }
 
+/// Theme for both looks.
 ThemeData buildTheme(bool sleek) {
   if (!sleek) {
     return ThemeData(colorSchemeSeed: Colors.teal, useMaterial3: true);
@@ -1542,6 +1598,27 @@ class SettingsPage extends StatelessWidget {
                   'Switch whenever you like. Your bills, parts, and transactions are kept.',
                   style: TextStyle(fontSize: 12, color: mutedText(context))),
             ),
+            const SizedBox(height: 16),
+            Text('Bill split: figure out bills every…',
+                style: Theme.of(context)
+                    .textTheme
+                    .titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 8),
+            Wrap(spacing: 8, runSpacing: 8, children: [
+              for (final n in [1, 2, 3, 4, 6, 8])
+                ChoiceChip(
+                  label: Text(n == 1 ? 'Every week' : 'Every $n weeks'),
+                  selected: store.periodWeeks == n,
+                  onSelected: (_) => store.setPeriodWeeks(n),
+                ),
+            ]),
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: Text(
+                  'Each bill is divided over the full periods before its due date, and the amount you need resets at the start of each period. Changing it starts a new period this week. Only used in Bill split.',
+                  style: TextStyle(fontSize: 12, color: mutedText(context))),
+            ),
             const Divider(height: 32),
             Text('Look & feel',
                 style: Theme.of(context)
@@ -1766,6 +1843,7 @@ class FunnelView extends StatelessWidget {
     final split = store.mode == FunnelMode.split;
     final children = <Widget>[];
 
+    // ---- top card ----
     children.add(heroCard(
       context,
       Column(
@@ -1800,7 +1878,7 @@ class FunnelView extends StatelessWidget {
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(
-                  'Sun ${shortDate(store.weekStartNow)} – Sat ${shortDate(store.weekEndNow)}: bills split across full weeks before due date; already-filled bills skip and lower funnel money stays across weeks.',
+                  '${store.periodWeeks == 1 ? 'This week' : 'This ${store.periodWeeks}-week period'} (${shortDate(store.weekStartNow)} – ${shortDate(store.weekEndNow)}): bills split across the full ${store.periodWeeks == 1 ? 'weeks' : '${store.periodWeeks}-week periods'} before the due date; already-filled bills skip and lower funnel money stays across periods.',
                   style: TextStyle(
                       fontSize: 12.5,
                       height: 1.35,
@@ -1827,6 +1905,7 @@ class FunnelView extends StatelessWidget {
       ),
     ));
 
+    // ---- weekly set-aside breakdown (direct mode) ----
     if (!split) {
       final weekly = <_Weekly>[];
       for (final st in store.stages) {
@@ -1906,6 +1985,7 @@ class FunnelView extends StatelessWidget {
       }
     }
 
+    // ---- funnel parts ----
     for (var s = 0; s < store.stages.length; s++) {
       final st = store.stages[s];
       final tt = p.stageTarget[s];
@@ -2054,6 +2134,7 @@ class FunnelView extends StatelessWidget {
       ),
     ));
 
+    // ---- bottom: free money ----
     final left = p.free;
     children.add(flowConnector(context, 'What\'s left'));
     children.add(Card(
@@ -2122,9 +2203,9 @@ class FunnelView extends StatelessWidget {
       if (due != null) 'due ${shortDate(due)}',
       if (!isBill) 'fun money',
       if (cyc != null && !cyc.paid && !cyc.overdue && cyc.perPeriod > 0.005)
-        '${money(cyc.perPeriod)}/wk (${cyc.totalPeriods} full wk${cyc.totalPeriods == 1 ? '' : 's'}) of ${money(cyc.fullAmount)}',
+        '${money(cyc.perPeriod)}/${store.periodUnit} (${cyc.totalPeriods} full ${store.periodUnit}${cyc.totalPeriods == 1 ? '' : 's'}) of ${money(cyc.fullAmount)}',
       if (savedNow > 0.005) '${money(savedNow)} already saved',
-      if (shortThisWeek) 'needs ${money(t - f)} more this week',
+      if (shortThisWeek) 'needs ${money(t - f)} more ${store.periodWeeks == 1 ? 'this week' : 'this period'}',
       if (cyc != null && cyc.overdue) 'overdue!',
       if (hasSpent) 'spent ${money(sp)} of ${money(f)} set',
       if (overspent) 'overspent by ${money(sp - f)}!',
@@ -2468,8 +2549,7 @@ Future<void> showBillPaidPrompt(
   final alreadyPaid = store.isPaid(it, y, m);
   final curOcc = it.occurrenceIn(y, m) ?? DateTime(y, m, 1);
   final nextMonthBase = DateTime(y, m + 1, 1);
-  final nextMonthDim =
-      DateTime(nextMonthBase.year, nextMonthBase.month + 1, 0).day;
+  final nextMonthDim = DateTime(nextMonthBase.year, nextMonthBase.month + 1, 0).day;
   final defaultNext = DateTime(
     nextMonthBase.year,
     nextMonthBase.month,
@@ -2485,8 +2565,7 @@ Future<void> showBillPaidPrompt(
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, setDState) {
         final fullWeeks =
-            (daysBetween(weekStartOf(store.today), weekStartOf(nextDueDate)) ~/
-                    7)
+            (daysBetween(periodStartOf(store.today), periodStartOf(nextDueDate)) ~/ periodDays)
                 .clamp(0, 52);
         final weeks = fullWeeks < 1 ? 1 : fullWeeks;
         final savedVal = double.tryParse(savedC.text) ?? 0.0;
@@ -2558,8 +2637,8 @@ Future<void> showBillPaidPrompt(
                     const SizedBox(height: 8),
                     Text(
                       fullWeeks < 1
-                          ? 'Due this week — needs ${money(need)} right away.'
-                          : 'Needs ${money(perWk)}/wk across $weeks full wk${weeks == 1 ? '' : 's'} until ${shortDate(nextDueDate)}.',
+                          ? 'Due this ${store.periodWeeks == 1 ? 'week' : 'period'} — needs ${money(need)} right away.'
+                          : 'Needs ${money(perWk)}/${store.periodUnit} across $weeks full ${store.periodUnit}${weeks == 1 ? '' : 's'} until ${shortDate(nextDueDate)}.',
                       style: TextStyle(
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
@@ -2586,9 +2665,8 @@ Future<void> showBillPaidPrompt(
             ),
             FilledButton(
               onPressed: () {
-                final sv = (!paidOff && !it.percent)
-                    ? (double.tryParse(savedC.text) ?? 0.0)
-                    : 0.0;
+                final sv =
+                    (!paidOff && !it.percent) ? (double.tryParse(savedC.text) ?? 0.0) : 0.0;
                 store.completeBillCycle(
                   it,
                   y,
@@ -2617,6 +2695,7 @@ class SplitLine {
   SplitLine(this.label, this.sub, this.amount, {this.isFree = false});
 }
 
+/// Works out how a new money-in would be spread, without saving it.
 List<SplitLine> previewMoneySplit(Txn t) {
   final before = store.plan();
   store.txns.add(t);
@@ -2722,6 +2801,7 @@ Future<bool?> showMoneyConfirm(
   );
 }
 
+/// Slide the knob all the way to the right to confirm.
 class SwipeToConfirm extends StatefulWidget {
   final VoidCallback onConfirm;
   const SwipeToConfirm({super.key, required this.onConfirm});
@@ -2862,6 +2942,7 @@ class _TxnSheetState extends State<TxnSheet> {
       final newTxn = Txn(date, a, income, note, income ? null : itemId,
           dest: income ? dest : null);
       if (income) {
+        // Show where the money will go and wait for a swipe to confirm.
         final lines = previewMoneySplit(newTxn);
         final ok = await showMoneyConfirm(context, a, lines);
         if (ok != true || !mounted) return;
